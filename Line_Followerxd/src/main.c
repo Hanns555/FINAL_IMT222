@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file    : main.c
-  * @brief   : Seguidor de linea - Seguimiento digital V7 - TIM6 generado por CubeMX, A6, LED LD3
+  * @brief   : Seguidor de linea - Seguimiento PID digital - TIM6 generado por CubeMX, A6, LED LD3
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -48,8 +48,8 @@
 // VARIABLES DE LOS MOTORES
 // ==================================================
 
-volatile int32_t ordenA = 0;
-volatile int32_t ordenB = 0;
+volatile float ordenA = 0.0f; // PWM firmado en porcentaje, canal derecho
+volatile float ordenB = 0.0f; // PWM firmado en porcentaje, canal izquierdo
 
 static int8_t sentidoA = 0;
 static int8_t sentidoB = 0;
@@ -119,6 +119,10 @@ volatile uint8_t calibracion_error = 0;
 // SEGUIMIENTO DIGITAL: PWM en puntos porcentuales
 // ==================================================
 volatile float pwm_base_izq = 28.0f, pwm_base_der = 28.0f;
+// Ajustes aplicados solo en 010. Los valores se expresan en puntos porcentuales.
+volatile float pwm_extra_recta = 4.0f;
+// Positivo: reduce PWM izquierdo y aumenta PWM derecho.
+volatile float trim_recta = 0.0f;
 volatile float pwm_maximo = 60.0f;
 volatile float pwm_izq = 0.0f, pwm_der = 0.0f;
 // Ajustar a -1 si la orden positiva no mueve esa rueda hacia adelante.
@@ -127,7 +131,14 @@ volatile int8_t adelante_A = -1, adelante_B = -1;
 // Parametros de ensayo (modificar con el robot detenido).
 volatile uint32_t duracion_prueba_ms = 0U; // Recorrido continuo
 volatile uint32_t limite_perdida_ms = 5000U; // Parar tras 5 s continuos en 000
-volatile float correccion_suave = 9.0f;
+// PID de linea. Error digital: -2 izquierda, 0 centro, +2 derecha.
+volatile float pid_kp = 9.0f;
+volatile float pid_ki = 0.0f;
+volatile float pid_kd = 0.015f;
+volatile float error_linea_pid = 0.0f, correccion_pid = 0.0f;
+static float integral_pwm = 0.0f, derivada_filtrada = 0.0f, error_anterior_pid = 0.0f;
+static uint8_t pid_activo = 0U;
+static uint32_t ultimo_pid_ms = 0U;
 volatile float pwm_busqueda = 35.0f;
 volatile float diferencia_busqueda = 35.0f;
 volatile float pwm_minimo = 25.0f;
@@ -237,9 +248,9 @@ static void leer_pulsador(uint32_t ahora)
 // CONTROL DE MOTORES
 // ==================================================
 
-static int32_t validar(int32_t v, int8_t previo)
+static float validar_pwm(float v, int8_t previo)
 {
-    if (v < -100 || v > 100)
+    if (!(v >= -100.0f && v <= 100.0f))
         return 0;
 
     if ((previo > 0 && v < 0) ||
@@ -249,7 +260,7 @@ static int32_t validar(int32_t v, int8_t previo)
     return v;
 }
 
-static void motor(int32_t v,
+static void motor(float v,
                   uint32_t canal,
                   GPIO_TypeDef *puerto,
                   uint16_t in1,
@@ -271,22 +282,20 @@ static void motor(int32_t v,
     HAL_GPIO_WritePin(puerto, in2,
         v < 0 ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
-    uint32_t d = (uint32_t)(v > 0 ? v : -v);
-
-    __HAL_TIM_SET_COMPARE(
-        &htim1,
-        canal,
-        (__HAL_TIM_GET_AUTORELOAD(&htim1) + 1U)
-        * d / 100U);
+    const float magnitud = v > 0.0f ? v : -v;
+    const uint32_t cuentas_periodo = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
+    // Redondear al escribir el CCR, no antes en el comando porcentual.
+    const uint32_t compare = (uint32_t)(magnitud * (float)cuentas_periodo / 100.0f + 0.5f);
+    __HAL_TIM_SET_COMPARE(&htim1, canal, compare);
 }
 
 static void aplicar(void)
 {
-    int32_t a = ordenA;
-    int32_t b = ordenB;
+    const float a = ordenA;
+    const float b = ordenB;
 
-    int32_t va = validar(a, sentidoA);
-    int32_t vb = validar(b, sentidoB);
+    const float va = validar_pwm(a, sentidoA);
+    const float vb = validar_pwm(b, sentidoB);
 
     if (a != va)
         ordenA = 0;
@@ -328,8 +337,16 @@ static void aplicar(void)
 // DESHABILITAR MOTORES
 // ==================================================
 
+static void reiniciar_pid(void)
+{
+    pid_activo = 0U;
+    integral_pwm = derivada_filtrada = error_anterior_pid = 0.0f;
+    error_linea_pid = correccion_pid = 0.0f;
+}
+
 static void detener_motores(void)
 {
+    reiniciar_pid();
     // STBY en nivel bajo
     HAL_GPIO_WritePin(GPIOB,
                       GPIO_PIN_4,
@@ -524,8 +541,8 @@ static void ordenar_avance(float i, float d, float maximo)
     // Signos corresponden a los canales fisicos A y B.
     float a = intercambio_activo ? pwm_der : pwm_izq;
     float b = intercambio_activo ? pwm_izq : pwm_der;
-    ordenA = (int32_t)(a + 0.5f) * signo_A;
-    ordenB = (int32_t)(b + 0.5f) * signo_B;
+    ordenA = a * signo_A;
+    ordenB = b * signo_B;
     aplicar();
 }
 
@@ -535,13 +552,51 @@ static void avanzar_suave(float i, float d, float maximo)
                    limitar(d, pwm_minimo, maximo), maximo);
 }
 
+static void avanzar_pid(float e, float base_i, float base_d, float maximo, uint32_t ahora)
+{
+    const float dt = 0.010f; // Periodo nominal de TIM6, en segundos.
+    const float limite_u = 22.0f; // Puntos porcentuales de PWM.
+    if (!pid_activo || (uint32_t)(ahora - ultimo_pid_ms) > 30U)
+    {
+        reiniciar_pid();
+        error_anterior_pid = e; // Sin pico D al entrar o retomar la linea.
+        pid_activo = 1U;
+    }
+    ultimo_pid_ms = ahora;
+
+    const float de = (e - error_anterior_pid) / dt;
+    derivada_filtrada = 0.80f * derivada_filtrada + 0.20f * de;
+    const float pd = pid_kp * e + pid_kd * derivada_filtrada;
+
+    if (pid_ki == 0.0f) integral_pwm = 0.0f;
+    const float candidato = limitar(integral_pwm + pid_ki * e * dt, -4.0f, 4.0f);
+    const float u_candidato = pd + candidato;
+    // Impedir que la integral crezca cuando empuja mas hacia un limite.
+    const uint8_t satura_derecha = u_candidato > limite_u ||
+                                  base_i + u_candidato > maximo ||
+                                  base_d - u_candidato < pwm_minimo;
+    const uint8_t satura_izquierda = u_candidato < -limite_u ||
+                                    base_i + u_candidato < pwm_minimo ||
+                                    base_d - u_candidato > maximo;
+    if (!((e > 0.0f && satura_derecha) || (e < 0.0f && satura_izquierda)))
+        integral_pwm = candidato;
+
+    error_anterior_pid = e;
+    error_linea_pid = e;
+    correccion_pid = limitar(pd + integral_pwm, -limite_u, limite_u);
+    avanzar_suave(base_i + correccion_pid, base_d - correccion_pid, maximo);
+}
+
 static void control_digital(uint32_t ahora)
 {
     float bi = pwm_base_izq, bd = pwm_base_der;
-    float maximo = pwm_maximo, c = correccion_suave, b = pwm_busqueda;
+    float maximo = pwm_maximo, b = pwm_busqueda;
     if (!(maximo >= 1.0f && maximo <= 60.0f &&
           bi >= 1.0f && bi <= maximo && bd >= 1.0f && bd <= maximo &&
-          c >= 1.0f && c <= 12.0f && b >= 1.0f && b <= maximo &&
+          pid_kp >= 0.0f && pid_kp <= 12.0f &&
+          pid_ki >= 0.0f && pid_ki <= 8.0f &&
+          pid_kd >= 0.0f && pid_kd <= 0.2f &&
+          b >= 1.0f && b <= maximo &&
           pwm_minimo >= 1.0f && pwm_minimo <= bi && pwm_minimo <= bd &&
           pwm_minimo <= b && diferencia_busqueda >= 1.0f &&
           diferencia_busqueda <= b) ||
@@ -574,6 +629,7 @@ static void control_digital(uint32_t ahora)
 
     if (patron == 0U)
     {
+        reiniciar_pid();
         if (!recuperando) { inicio_perdida = ahora; recuperando = 1; }
         tiempo_perdida_ms = (uint32_t)(ahora - inicio_perdida);
         if (tiempo_perdida_ms >= perdida_activa) { parar_prueba(1); return; }
@@ -592,25 +648,30 @@ static void control_digital(uint32_t ahora)
     recuperando = 0;
     tiempo_perdida_ms = 0;
     estado_prueba = 2;
-    switch (patron)
+    static const int8_t error_por_patron[8] = {0, 2, 0, 1, -2, 0, -1, 0};
+    if (patron == 5U || patron == 7U)
     {
-        case 1: // 001: derecha fuerte
-            ultimo_lado = 1; avanzar_suave(bi + 2.0f*c, bd - 2.0f*c, maximo); break;
-        case 2: // 010: recta
-            ordenar_avance(bi, bd, maximo); break;
-        case 3: // 011: derecha suave
-            ultimo_lado = 1; avanzar_suave(bi + c, bd - c, maximo); break;
-        case 4: // 100: izquierda fuerte
-            ultimo_lado = -1; avanzar_suave(bi - 2.0f*c, bd + 2.0f*c, maximo); break;
-        case 5: // 101: ambiguo, detener mientras persista
-            estado_prueba = 4; ordenar_avance(0.0f, 0.0f, maximo); break;
-        case 6: // 110: izquierda suave
-            ultimo_lado = -1; avanzar_suave(bi - c, bd + c, maximo); break;
-        case 7: // 111: zona negra ancha, avanzar lentamente
-            avanzar_suave(bi * 0.65f, bd * 0.65f, maximo); break;
-        default:
-            parar_prueba(4); return;
+        reiniciar_pid();
+        if (patron == 5U)
+        {
+            estado_prueba = 4;
+            ordenar_avance(0.0f, 0.0f, maximo);
+        }
+        else avanzar_suave(bi * 0.65f, bd * 0.65f, maximo);
+        return;
     }
+    if (patron >= 8U) { parar_prueba(4); return; }
+
+    const float e = error_por_patron[patron];
+    if (e != 0.0f) ultimo_lado = e > 0.0f ? 1 : -1;
+    if (patron == 2U)
+    {
+        const float extra = limitar(pwm_extra_recta, 0.0f, 8.0f);
+        const float trim = limitar(trim_recta, -3.0f, 3.0f);
+        bi += extra - trim;
+        bd += extra + trim;
+    }
+    avanzar_pid(e, bi, bd, maximo, ahora);
 }
 
 static void actualizar_control(uint32_t ahora)
@@ -732,8 +793,8 @@ static void comando_serial(uint8_t c)
         case 'a': pwm_base_izq = limitar(pwm_base_izq-1, pwm_minimo, 45); break;
         case 'w': pwm_base_der = limitar(pwm_base_der+1, pwm_minimo, 45); break;
         case 's': pwm_base_der = limitar(pwm_base_der-1, pwm_minimo, 45); break;
-        case 'e': correccion_suave = limitar(correccion_suave+1, 1, 12); break;
-        case 'd': correccion_suave = limitar(correccion_suave-1, 1, 12); break;
+        case 'e': pid_kp = limitar(pid_kp+1.0f, 0.0f, 12.0f); break;
+        case 'd': pid_kp = limitar(pid_kp-1.0f, 0.0f, 12.0f); break;
         case 'r': diferencia_busqueda = limitar(diferencia_busqueda+1, 1, pwm_busqueda); break;
         case 'f': diferencia_busqueda = limitar(diferencia_busqueda-1, 1, pwm_busqueda); break;
         default: break; // CR/LF y caracteres no reconocidos.
@@ -768,7 +829,7 @@ static void monitor_serial(void)
             "T:%lu PAT:%u%u%u PWM_L:%d PWM_R:%d "
             "MODO:%u EST:%u FIN:%u RUN:%lu LOST:%lu "
             "ADC:%u,%u,%u E1000:%d EV:%u "
-            "BASE:%d,%d C:%d B:%d SW:%u SIDE:%d MAXT:%lu MAXLOST:%lu EVT:%lu OV:%lu LED:%u BTN:%u\r\n",
+            "BASE:%d,%d C:%d B:%d SW:%u SIDE:%d MAXT:%lu MAXLOST:%lu EVT:%lu OV:%lu LED:%u BTN:%u ELINE:%d U10:%d\r\n",
             (unsigned long)ahora,
             (unsigned int)izq, (unsigned int)cen, (unsigned int)der,
             (int)(pwm_izq + 0.5f),
@@ -783,14 +844,15 @@ static void monitor_serial(void)
             error_valido ? (int)(error_posicion * 1000.0f) : 0,
             (unsigned int)error_valido,
             (int)pwm_base_izq, (int)pwm_base_der,
-            (int)correccion_suave, (int)diferencia_busqueda,
+            (int)pid_kp, (int)diferencia_busqueda,
             (unsigned int)canales_invertidos, (int)ultimo_lado,
             (unsigned long)duracion_prueba_ms,
             (unsigned long)limite_perdida_ms,
             (unsigned long)eventos_tim6,
             (unsigned long)atrasos_control,
             (unsigned int)(estado_prueba == 3U),
-            (unsigned int)boton_estable);
+            (unsigned int)boton_estable,
+            (int)error_linea_pid, (int)(10.0f * correccion_pid));
         tx_indice = 0;
         tx_longitud = (n > 0 && n < (int)sizeof(mensaje)) ? (uint16_t)n : 0U;
     }
